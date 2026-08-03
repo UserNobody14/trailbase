@@ -1,7 +1,12 @@
 import { test } from "vitest";
 import { describe, it, expect } from "vitest";
 
-import { FetchError, initClient } from "../src/index";
+import {
+  FetchError,
+  generatePkcePair,
+  initClient,
+  pkcePairFromVerifier,
+} from "../src/index";
 import type { Transport } from "../src/index";
 import { parseJSON } from "../src/json";
 import {
@@ -72,6 +77,24 @@ class RecordingTransport implements Transport {
   }
 }
 
+/// Builds an unsigned, decodable JWT. `jwt-decode` does not verify signatures.
+function fakeAuthToken(email: string): string {
+  const encode = (value: object) =>
+    btoa(JSON.stringify(value))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+
+  const now = Math.floor(Date.now() / 1000);
+  return `${encode({ alg: "none", typ: "JWT" })}.${encode({
+    sub: "6a8f0e6c-1a3b-7cde-8000-000000000000",
+    iat: now,
+    exp: now + 3600,
+    email,
+    csrf_token: "csrf",
+  })}.`;
+}
+
 describe("register", () => {
   it("registers an email account without signing in", async () => {
     const transport = new RecordingTransport(
@@ -132,6 +155,87 @@ describe("register", () => {
     expect(err).toBeInstanceOf(FetchError);
     expect((err as FetchError).status).toBe(400);
     expect((err as FetchError).msg).toBe("Missing email");
+  });
+});
+
+describe("oauth", () => {
+  it("derives the pkce challenge", async () => {
+    // Test vector from RFC 7636, appendix B.
+    const pair = await pkcePairFromVerifier(
+      "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+    );
+    expect(pair.challenge).toBe("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+
+    const generated = await generatePkcePair();
+    expect(generated.challenge).toBe(
+      (await pkcePairFromVerifier(generated.verifier)).challenge,
+    );
+    expect(generated.verifier).not.toBe((await generatePkcePair()).verifier);
+  });
+
+  it("builds the provider and auth-ui login urls", async () => {
+    const client = initClient("http://localhost");
+    const pkce = await pkcePairFromVerifier("verifier");
+
+    const url = client.oauthLoginUrl("google", "my-app://callback", pkce)!;
+    expect(url.pathname).toBe("/api/auth/v1/oauth/google/login");
+
+    const uiUrl = client.authUiLoginUrl("my-app://callback", pkce)!;
+    expect(uiUrl.pathname).toBe("/_/auth/login");
+
+    for (const u of [url, uiUrl]) {
+      expect(u.searchParams.get("response_type")).toBe("code");
+      expect(u.searchParams.get("redirect_uri")).toBe("my-app://callback");
+      expect(u.searchParams.get("pkce_code_challenge")).toBe(pkce.challenge);
+    }
+  });
+
+  it("exchanges an auth code for tokens", async () => {
+    const transport = new RecordingTransport(
+      () =>
+        new Response(
+          JSON.stringify({
+            auth_token: fakeAuthToken("alice@example.org"),
+            refresh_token: "refresh",
+            csrf_token: "csrf",
+          }),
+          { status: 200 },
+        ),
+    );
+    const client = initClient("http://localhost", { transport });
+
+    await client.loginWithAuthCode("a".repeat(24), {
+      pkceCodeVerifier: "verifier",
+    });
+
+    expect(transport.paths).toStrictEqual(["/api/auth/v1/token"]);
+    expect(transport.bodies[0]).toStrictEqual({
+      authorization_code: "a".repeat(24),
+      pkce_code_verifier: "verifier",
+    });
+    expect(client.user()?.email).toBe("alice@example.org");
+  });
+
+  it("lists configured providers", async () => {
+    const transport = new RecordingTransport(
+      () =>
+        new Response(
+          JSON.stringify({
+            providers: [
+              ["google", "Google"],
+              ["oidc0", "My IdP"],
+            ],
+          }),
+          { status: 200 },
+        ),
+    );
+    const client = initClient("http://localhost", { transport });
+
+    expect(await client.listOAuthProviders()).toStrictEqual([
+      { name: "google", displayName: "Google" },
+      { name: "oidc0", displayName: "My IdP" },
+    ]);
+    expect(transport.paths).toStrictEqual(["/api/auth/v1/oauth/providers"]);
   });
 });
 

@@ -9,6 +9,7 @@ from trailbase import (
     InsertEvent,
     UpdateEvent,
     DeleteEvent,
+    PkcePair,
     RecordId,
     JSON,
     JSON_OBJECT,
@@ -22,6 +23,8 @@ import mintotp  # type: ignore
 import os
 import pytest
 import subprocess
+
+from urllib.parse import parse_qs, urlparse
 
 from time import time, sleep
 from typing import List, cast
@@ -428,6 +431,35 @@ def test_filter_is_not_null_factory():
     f = Filter.is_not_null("col0")
     assert f.value == "!NULL"
     assert f.op is CompareOp.IS_NOT_NULL
+
+
+def test_pkce_challenge_derivation():
+    # Test vector from RFC 7636, appendix B.
+    pair = PkcePair.from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert pair.challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+    generated = PkcePair.generate()
+    assert generated.challenge == PkcePair.from_verifier(generated.verifier).challenge
+    assert generated.verifier != PkcePair.generate().verifier
+
+
+def test_oauth_login_urls():
+    client = Client("http://localhost:4000", tokens=None)
+    pkce = PkcePair.from_verifier("verifier")
+
+    url = client.oauth_login_url("google", "my-app://callback", pkce)
+    ui_url = client.auth_ui_login_url("my-app://callback", pkce)
+
+    assert url.startswith(
+        "http://localhost:4000/api/auth/v1/oauth/google/login?"
+    )
+    assert ui_url.startswith("http://localhost:4000/_/auth/login?")
+
+    for u in [url, ui_url]:
+        query = parse_qs(urlparse(u).query)
+        assert query["response_type"] == ["code"]
+        assert query["redirect_uri"] == ["my-app://callback"]
+        assert query["pkce_code_challenge"] == [pkce.challenge]
 
 
 logger = logging.getLogger(__name__)

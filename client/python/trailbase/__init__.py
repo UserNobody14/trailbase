@@ -2,17 +2,22 @@ __title__ = "trailbase"
 __description__ = "TrailBase client SDK for python."
 __version__ = "0.1.0"
 
+import base64
+import hashlib
 import httpx
 import jwt
 import logging
+import secrets
 import typing
 import json
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from enum import Enum
 from contextlib import contextmanager
 from time import time
 from typing import ContextManager, TypeAlias, cast, final
+from urllib.parse import urlencode
 
 JSON: TypeAlias = dict[str, "JSON"] | list["JSON"] | str | int | float | bool | None
 JSON_OBJECT: TypeAlias = dict[str, JSON]
@@ -27,6 +32,51 @@ class FetchException(Exception):
         self.status = status
         self.message = message
         super().__init__(f"FetchException(status={self.status}, '{self.message}')")
+
+
+@dataclass(frozen=True)
+class OAuthProvider:
+    """An OAuth provider configured on the server."""
+
+    name: str
+    display_name: str
+
+
+@dataclass(frozen=True)
+class PkcePair:
+    """A PKCE code verifier alongside its derived challenge.
+
+    The challenge is handed to the server when starting an OAuth login, the
+    verifier is kept locally and passed to `Client.login_with_auth_code`.
+    """
+
+    verifier: str
+    challenge: str
+
+    @staticmethod
+    def generate() -> "PkcePair":
+        """Generates a pair from 32 bytes of cryptographically secure randomness."""
+        return PkcePair.from_verifier(_base64_url_no_pad(secrets.token_bytes(32)))
+
+    @staticmethod
+    def from_verifier(verifier: str) -> "PkcePair":
+        """Derives the challenge as base64UrlNoPad(sha256(verifier))."""
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        return PkcePair(verifier=verifier, challenge=_base64_url_no_pad(digest))
+
+
+def _base64_url_no_pad(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _auth_code_flow_query(redirect_uri: str, pkce: PkcePair) -> str:
+    return urlencode(
+        {
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "pkce_code_challenge": pkce.challenge,
+        }
+    )
 
 
 class RecordId:
@@ -426,6 +476,53 @@ class Client:
                 "redirect_uri": redirect_uri,
             },
         )
+
+    def list_oauth_providers(self) -> list[OAuthProvider]:
+        """Lists the OAuth providers configured on the server."""
+        response = self.fetch(f"{_AUTH_API}/oauth/providers")
+        providers = cast(list[list[str]], response.json()["providers"])
+        return [
+            OAuthProvider(name=name, display_name=display_name)
+            for name, display_name in providers
+        ]
+
+    def oauth_login_url(self, provider: str, redirect_uri: str, pkce: PkcePair) -> str:
+        """Builds the URL starting an OAuth login with `provider`.
+
+        Open it in a browser. Once the user has authenticated, the server
+        redirects to `redirect_uri` with a `code` query parameter to be passed
+        to `login_with_auth_code` alongside the pair's verifier.
+
+        `redirect_uri` must be covered by the server's `redirect_uri_allowlist`
+        or `custom_uri_schemes` configuration.
+        """
+        query = _auth_code_flow_query(redirect_uri, pkce)
+        return f"{self._site}/{_AUTH_API}/oauth/{provider}/login?{query}"
+
+    def auth_ui_login_url(self, redirect_uri: str, pkce: PkcePair) -> str:
+        """Builds the URL of the first-party auth UI's login page, which lets
+        the user pick an OAuth provider (or sign in with a password) in the
+        browser.
+
+        Otherwise behaves like `oauth_login_url`.
+        """
+        query = _auth_code_flow_query(redirect_uri, pkce)
+        return f"{self._site}/_/auth/login?{query}"
+
+    def login_with_auth_code(
+        self, auth_code: str, pkce_code_verifier: str | None = None
+    ) -> None:
+        """Exchanges the authorization code received on the OAuth redirect for tokens."""
+        response = self.fetch(
+            f"{_AUTH_API}/token",
+            method="POST",
+            data={
+                "authorization_code": auth_code,
+                "pkce_code_verifier": pkce_code_verifier,
+            },
+        )
+
+        self._set_token_state(TokenState.build(Tokens.from_json(response.json())))
 
     def login(self, email_or_username: str, password: str) -> MultiFactorAuthToken | None:
         response = self.fetch(

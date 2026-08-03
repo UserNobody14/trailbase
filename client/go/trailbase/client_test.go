@@ -6,10 +6,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -150,6 +152,53 @@ func TestAuth(t *testing.T) {
 	assertFine(t, err)
 	assert(t, client.Tokens() == nil, "should be nil")
 	assert(t, client.User() == nil, "should be nil")
+}
+
+func TestPkceChallengeDerivation(t *testing.T) {
+	// Test vector from RFC 7636, appendix B.
+	pair := PkcePairFromVerifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+	assertEqual(t, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", pair.Challenge)
+
+	generated, err := GeneratePkcePair()
+	assertFine(t, err)
+	assertEqual(t, PkcePairFromVerifier(generated.Verifier).Challenge, generated.Challenge)
+
+	other, err := GeneratePkcePair()
+	assertFine(t, err)
+	assert(t, generated.Verifier != other.Verifier, "verifiers should differ")
+}
+
+func TestOAuthLoginUrls(t *testing.T) {
+	client, err := NewClient(SITE)
+	assertFine(t, err)
+
+	pkce := PkcePairFromVerifier("verifier")
+
+	loginUrl := client.OAuthLoginUrl("google", "my-app://callback", pkce)
+	assertEqual(t, "/api/auth/v1/oauth/google/login", loginUrl.Path)
+
+	uiUrl := client.AuthUiLoginUrl("my-app://callback", pkce)
+	assertEqual(t, "/_/auth/login", uiUrl.Path)
+
+	for _, u := range []*url.URL{loginUrl, uiUrl} {
+		query := u.Query()
+		assertEqual(t, "code", query.Get("response_type"))
+		assertEqual(t, "my-app://callback", query.Get("redirect_uri"))
+		assertEqual(t, pkce.Challenge, query.Get("pkce_code_challenge"))
+	}
+}
+
+func TestListOAuthProviders(t *testing.T) {
+	client, err := NewClient(SITE)
+	assertFine(t, err)
+
+	providers, err := client.ListOAuthProviders()
+	assertFine(t, err)
+
+	sort.Slice(providers, func(i, j int) bool { return providers[i].Name < providers[j].Name })
+	assertEqual(t, 2, len(providers))
+	assertEqual(t, OAuthProvider{Name: "discord", DisplayName: "Discord"}, providers[0])
+	assertEqual(t, OAuthProvider{Name: "oidc0", DisplayName: "My OIDC"}, providers[1])
 }
 
 func TestRegister(t *testing.T) {

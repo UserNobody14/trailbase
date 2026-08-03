@@ -15,8 +15,34 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import org.kotlincrypto.hash.sha2.SHA256
+import org.kotlincrypto.random.CryptoRand
 
 @Serializable data class User(val id: String, val email: String?, val username: String?)
+
+/** An OAuth provider configured on the server. */
+data class OAuthProvider(val name: String, val displayName: String)
+
+/**
+ * A PKCE code verifier alongside its derived challenge.
+ *
+ * The challenge is handed to the server when starting an OAuth login, the verifier is kept locally
+ * and passed to [Client.loginWithAuthCode].
+ */
+data class PkcePair(val verifier: String, val challenge: String) {
+  companion object {
+    /** Generates a pair from 32 bytes of cryptographically secure randomness. */
+    fun generate(): PkcePair =
+            fromVerifier(base64UrlNoPad(CryptoRand.Default.nextBytes(ByteArray(32))))
+
+    /** Derives the challenge as base64UrlNoPad(sha256(verifier)). */
+    fun fromVerifier(verifier: String): PkcePair =
+            PkcePair(verifier, base64UrlNoPad(SHA256().digest(verifier.encodeToByteArray())))
+  }
+}
+
+private fun base64UrlNoPad(bytes: ByteArray): String =
+        Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT).encode(bytes)
 
 @Serializable
 data class Tokens(
@@ -550,6 +576,57 @@ class Client(
    * Register a new user. Does not sign them in: accounts with an email address have to verify it
    * before they can sign in.
    */
+  /** Lists the OAuth providers configured on the server. */
+  suspend fun listOAuthProviders(): List<OAuthProvider> {
+    @Serializable data class Response(val providers: List<List<String>>)
+
+    val response: Response = fetch("${AUTH_API}/oauth/providers").body()
+    return response.providers.map { OAuthProvider(name = it[0], displayName = it[1]) }
+  }
+
+  /**
+   * Builds the URL starting an OAuth login with [provider].
+   *
+   * Open it in a browser. Once the user has authenticated, the server redirects to [redirectUri]
+   * with a `code` query parameter to be passed to [loginWithAuthCode] alongside the pair's
+   * verifier.
+   *
+   * [redirectUri] must be covered by the server's `redirect_uri_allowlist` or
+   * `custom_uri_schemes` configuration.
+   */
+  fun oauthLoginUrl(provider: String, redirectUri: String, pkce: PkcePair): Url =
+          authCodeFlowUrl("/${AUTH_API}/oauth/${provider}/login", redirectUri, pkce)
+
+  /**
+   * Builds the URL of the first-party auth UI's login page, which lets the user pick an OAuth
+   * provider (or sign in with a password) in the browser.
+   *
+   * Otherwise behaves like [oauthLoginUrl].
+   */
+  fun authUiLoginUrl(redirectUri: String, pkce: PkcePair): Url =
+          authCodeFlowUrl("/_/auth/login", redirectUri, pkce)
+
+  private fun authCodeFlowUrl(path: String, redirectUri: String, pkce: PkcePair): Url =
+          URLBuilder(site).apply {
+                    this.path(path)
+                    parameters.append("response_type", "code")
+                    parameters.append("redirect_uri", redirectUri)
+                    parameters.append("pkce_code_challenge", pkce.challenge)
+                  }
+                  .build()
+
+  /** Exchanges the authorization code received on the OAuth redirect for tokens. */
+  suspend fun loginWithAuthCode(authCode: String, pkceCodeVerifier: String? = null) {
+    @Serializable
+    data class Request(val authorization_code: String, val pkce_code_verifier: String?)
+
+    val response =
+            fetch("${AUTH_API}/token", Method.post, Request(authCode, pkceCodeVerifier))
+
+    val tokens: Tokens = response.body()
+    tokenState = TokenState.build(tokens)
+  }
+
   suspend fun register(
           password: String,
           email: String? = null,

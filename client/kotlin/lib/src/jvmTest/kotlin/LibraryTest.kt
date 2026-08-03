@@ -226,6 +226,35 @@ class ClientTest {
   }
 
   @Test
+  fun `pkce challenge derivation`() {
+    // Test vector from RFC 7636, appendix B.
+    val pair = PkcePair.fromVerifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assertEquals("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", pair.challenge)
+
+    val generated = PkcePair.generate()
+    assertEquals(PkcePair.fromVerifier(generated.verifier).challenge, generated.challenge)
+    assertNotEquals(generated.verifier, PkcePair.generate().verifier)
+  }
+
+  @Test
+  fun `oauth login urls`() {
+    val client = Client("http://${address}")
+    val pkce = PkcePair.fromVerifier("verifier")
+
+    val loginUrl = client.oauthLoginUrl("google", "my-app://callback", pkce)
+    assertEquals("/api/auth/v1/oauth/google/login", loginUrl.encodedPath)
+
+    val uiUrl = client.authUiLoginUrl("my-app://callback", pkce)
+    assertEquals("/_/auth/login", uiUrl.encodedPath)
+
+    for (url in listOf(loginUrl, uiUrl)) {
+      assertEquals("code", url.parameters["response_type"])
+      assertEquals("my-app://callback", url.parameters["redirect_uri"])
+      assertEquals(pkce.challenge, url.parameters["pkce_code_challenge"])
+    }
+  }
+
+  @Test
   fun `client authentication anonymous`() = runTest {
     val client = Client("http://${address}")
 

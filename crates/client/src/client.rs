@@ -1,8 +1,10 @@
+use base64::prelude::*;
 use parking_lot::RwLock;
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::sync::Arc;
 use tracing::*;
@@ -164,6 +166,42 @@ pub struct PromoteOptions {
   pub username: Option<String>,
 }
 
+/// An OAuth provider configured on the server.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct OAuthProvider {
+  pub name: String,
+  pub display_name: String,
+}
+
+/// A PKCE code verifier alongside its derived challenge.
+///
+/// The challenge is handed to the server when starting an OAuth login, the
+/// verifier is kept locally and passed to [`Client::login_with_auth_code`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PkcePair {
+  pub verifier: String,
+  pub challenge: String,
+}
+
+impl PkcePair {
+  /// Generates a new pair from 32 bytes of cryptographically secure randomness.
+  pub fn generate() -> PkcePair {
+    let mut bytes = [0u8; 32];
+    rand::fill(&mut bytes);
+    return PkcePair::from_verifier(BASE64_URL_SAFE_NO_PAD.encode(bytes));
+  }
+
+  /// Derives the challenge as `base64UrlNoPad(sha256(verifier))`.
+  pub fn from_verifier(verifier: impl Into<String>) -> PkcePair {
+    let verifier: String = verifier.into();
+    let challenge = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    return PkcePair {
+      verifier,
+      challenge,
+    };
+  }
+}
+
 #[derive(Default)]
 pub struct RegisterOptions {
   pub password: String,
@@ -313,6 +351,106 @@ impl Client {
         /* error_for_status= */ true,
       )
       .await?;
+
+    return Ok(());
+  }
+
+  /// Lists the OAuth providers configured on the server.
+  pub async fn list_oauth_providers(&self) -> Result<Vec<OAuthProvider>, Error> {
+    let response = self
+      .state
+      .fetch(
+        &format!("/{AUTH_API}/oauth/providers"),
+        Method::GET,
+        None,
+        None,
+        /* error_for_status= */ true,
+      )
+      .await?;
+
+    #[derive(Deserialize)]
+    struct Response {
+      providers: Vec<(String, String)>,
+    }
+
+    return Ok(
+      json::<Response>(error_for_status_unpack(response)?)
+        .await?
+        .providers
+        .into_iter()
+        .map(|(name, display_name)| OAuthProvider { name, display_name })
+        .collect(),
+    );
+  }
+
+  /// Builds the URL starting an OAuth login with the given provider.
+  ///
+  /// Open it in a browser. Once the user has authenticated, the server redirects
+  /// to `redirect_uri` with a `code` query parameter to be passed to
+  /// [`Client::login_with_auth_code`] alongside the pair's verifier.
+  ///
+  /// The `redirect_uri` must be covered by the server's `redirect_uri_allowlist`
+  /// or `custom_uri_schemes` configuration.
+  pub fn oauth_login_url(
+    &self,
+    provider: &str,
+    redirect_uri: &str,
+    pkce: &PkcePair,
+  ) -> Result<url::Url, Error> {
+    let mut url = self
+      .state
+      .base_url
+      .join(&format!("/{AUTH_API}/oauth/{provider}/login"))
+      .map_err(Error::InvalidUrl)?;
+    append_auth_code_flow_params(&mut url, redirect_uri, pkce);
+    return Ok(url);
+  }
+
+  /// Builds the URL of the first-party auth UI's login page, which lets the user
+  /// pick an OAuth provider (or sign in with a password) in the browser.
+  ///
+  /// Otherwise behaves like [`Client::oauth_login_url`].
+  pub fn auth_ui_login_url(&self, redirect_uri: &str, pkce: &PkcePair) -> Result<url::Url, Error> {
+    let mut url = self
+      .state
+      .base_url
+      .join("/_/auth/login")
+      .map_err(Error::InvalidUrl)?;
+    append_auth_code_flow_params(&mut url, redirect_uri, pkce);
+    return Ok(url);
+  }
+
+  /// Exchanges the authorization code received on the OAuth redirect for tokens.
+  pub async fn login_with_auth_code(
+    &self,
+    auth_code: &str,
+    pkce_code_verifier: Option<&str>,
+  ) -> Result<(), Error> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+      authorization_code: &'a str,
+      pkce_code_verifier: Option<&'a str>,
+    }
+
+    let response = self
+      .state
+      .fetch(
+        &format!("/{AUTH_API}/token"),
+        Method::POST,
+        Some(
+          serde_json::to_vec(&Request {
+            authorization_code: auth_code,
+            pkce_code_verifier,
+          })
+          .map_err(Error::RecordSerialization)?,
+        ),
+        None,
+        /* error_for_status= */ true,
+      )
+      .await?;
+
+    let tokens: Tokens = json(error_for_status_unpack(response)?).await?;
+    self.update_tokens(Some(&tokens));
 
     return Ok(());
   }
@@ -634,6 +772,15 @@ fn now() -> u64 {
     .as_secs();
 }
 
+/// Adds the query parameters selecting the authorization-code flow with PKCE.
+fn append_auth_code_flow_params(url: &mut url::Url, redirect_uri: &str, pkce: &PkcePair) {
+  url
+    .query_pairs_mut()
+    .append_pair("response_type", "code")
+    .append_pair("redirect_uri", redirect_uri)
+    .append_pair("pkce_code_challenge", &pkce.challenge);
+}
+
 fn error_for_status_unpack(
   resp: http::Response<reqwest::Body>,
 ) -> Result<http::Response<reqwest::Body>, Error> {
@@ -667,5 +814,55 @@ mod tests {
       .await
       .unwrap();
     }
+  }
+
+  #[test]
+  fn pkce_challenge_derivation_test() {
+    // Test vector from RFC 7636, appendix B.
+    let pair = PkcePair::from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    assert_eq!(
+      "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      pair.challenge
+    );
+
+    let generated = PkcePair::generate();
+    assert_eq!(
+      generated.challenge,
+      PkcePair::from_verifier(&generated.verifier).challenge
+    );
+    assert_ne!(generated.verifier, PkcePair::generate().verifier);
+  }
+
+  #[test]
+  fn oauth_login_url_test() {
+    let client = Client::new("http://127.0.0.1:4000", None).unwrap();
+    let pkce = PkcePair::from_verifier("verifier");
+
+    let url = client
+      .oauth_login_url("google", "my-app://callback", &pkce)
+      .unwrap();
+    assert_eq!("/api/auth/v1/oauth/google/login", url.path());
+
+    let params: Vec<_> = url.query_pairs().collect();
+    assert_eq!(
+      vec![
+        (Cow::Borrowed("response_type"), Cow::Borrowed("code")),
+        (
+          Cow::Borrowed("redirect_uri"),
+          Cow::Borrowed("my-app://callback")
+        ),
+        (
+          Cow::Borrowed("pkce_code_challenge"),
+          Cow::Borrowed(pkce.challenge.as_str())
+        ),
+      ],
+      params
+    );
+
+    let ui_url = client
+      .auth_ui_login_url("my-app://callback", &pkce)
+      .unwrap();
+    assert_eq!("/_/auth/login", ui_url.path());
+    assert_eq!(url.query(), ui_url.query());
   }
 }

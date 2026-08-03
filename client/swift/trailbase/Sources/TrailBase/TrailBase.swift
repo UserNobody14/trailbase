@@ -1,3 +1,4 @@
+import Crypto
 import EventSource
 import Foundation
 import FoundationNetworking
@@ -18,6 +19,42 @@ public struct Tokens: Codable, Hashable, Equatable, Sendable {
 
 public struct MultiFactorAuthToken: Codable, Hashable, Equatable, Sendable {
   let mfa_token: String
+}
+
+/// An OAuth provider configured on the server.
+public struct OAuthProvider: Hashable, Equatable, Sendable {
+  public let name: String
+  public let displayName: String
+}
+
+/// A PKCE code verifier alongside its derived challenge.
+///
+/// The challenge is handed to the server when starting an OAuth login, the verifier is kept
+/// locally and passed to `Client.loginWithAuthCode`.
+public struct PkcePair: Hashable, Equatable, Sendable {
+  public let verifier: String
+  public let challenge: String
+
+  /// Generates a pair from 32 bytes of cryptographically secure randomness.
+  public static func generate() -> PkcePair {
+    let bytes = (0..<32).map { _ in UInt8.random(in: .min ... .max) }
+    return fromVerifier(base64UrlNoPad(Data(bytes)))
+  }
+
+  /// Derives the challenge as base64UrlNoPad(sha256(verifier)).
+  public static func fromVerifier(_ verifier: String) -> PkcePair {
+    let digest = SHA256.hash(data: Data(verifier.utf8))
+    return PkcePair(verifier: verifier, challenge: base64UrlNoPad(Data(digest)))
+  }
+}
+
+private func base64UrlNoPad(_ data: Data) -> String {
+  return
+    data
+    .base64EncodedString()
+    .replacingOccurrences(of: "+", with: "-")
+    .replacingOccurrences(of: "/", with: "_")
+    .replacingOccurrences(of: "=", with: "")
 }
 
 public struct Pagination {
@@ -414,6 +451,70 @@ public class Client {
 
   /// Register a new user. Does not sign them in: accounts with an email address
   /// have to verify it before they can sign in.
+  /// Lists the OAuth providers configured on the server.
+  public func listOAuthProviders() async throws -> [OAuthProvider] {
+    struct Response: Codable {
+      let providers: [[String]]
+    }
+
+    let (_, data) = try await self.fetch(path: "/\(AUTH_API)/oauth/providers", method: "GET")
+    return try JSONDecoder().decode(Response.self, from: data).providers.map {
+      OAuthProvider(name: $0[0], displayName: $0[1])
+    }
+  }
+
+  /// Builds the URL starting an OAuth login with `provider`.
+  ///
+  /// Open it in a browser. Once the user has authenticated, the server redirects to `redirectUri`
+  /// with a `code` query parameter to be passed to `loginWithAuthCode` alongside the pair's
+  /// verifier.
+  ///
+  /// `redirectUri` must be covered by the server's `redirect_uri_allowlist` or
+  /// `custom_uri_schemes` configuration.
+  public func oauthLoginUrl(provider: String, redirectUri: String, pkce: PkcePair) -> URL? {
+    return authCodeFlowUrl(
+      path: "/\(AUTH_API)/oauth/\(provider)/login", redirectUri: redirectUri, pkce: pkce)
+  }
+
+  /// Builds the URL of the first-party auth UI's login page, which lets the user pick an OAuth
+  /// provider (or sign in with a password) in the browser.
+  ///
+  /// Otherwise behaves like `oauthLoginUrl`.
+  public func authUiLoginUrl(redirectUri: String, pkce: PkcePair) -> URL? {
+    return authCodeFlowUrl(path: "/_/auth/login", redirectUri: redirectUri, pkce: pkce)
+  }
+
+  private func authCodeFlowUrl(path: String, redirectUri: String, pkce: PkcePair) -> URL? {
+    guard var components = URLComponents(url: self.base, resolvingAgainstBaseURL: false) else {
+      return nil
+    }
+
+    components.path = path
+    components.queryItems = [
+      URLQueryItem(name: "response_type", value: "code"),
+      URLQueryItem(name: "redirect_uri", value: redirectUri),
+      URLQueryItem(name: "pkce_code_challenge", value: pkce.challenge),
+    ]
+
+    return components.url
+  }
+
+  /// Exchanges the authorization code received on the OAuth redirect for tokens.
+  public func loginWithAuthCode(_ authCode: String, pkceCodeVerifier: String? = nil) async throws {
+    struct Request: Codable {
+      let authorization_code: String
+      let pkce_code_verifier: String?
+    }
+
+    let body = try JSONEncoder().encode(
+      Request(authorization_code: authCode, pkce_code_verifier: pkceCodeVerifier))
+    let (_, data) = try await self.fetch(
+      path: "/\(AUTH_API)/token", method: "POST", body: body)
+
+    let tokens = try JSONDecoder().decode(Tokens.self, from: data)
+    let _ = try updateTokens(tokens: tokens)
+  }
+
   public func register(
     password: String,
     email: String? = nil,

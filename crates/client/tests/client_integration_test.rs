@@ -210,6 +210,27 @@ async fn login_test() {
   client.refresh().await.unwrap();
 }
 
+async fn list_oauth_providers_test() {
+  let client = Client::new(&*site(), None).unwrap();
+
+  let mut providers = client.list_oauth_providers().await.unwrap();
+  providers.sort_by(|a, b| a.name.cmp(&b.name));
+
+  assert_eq!(
+    vec![
+      trailbase_client::OAuthProvider {
+        name: "discord".to_string(),
+        display_name: "Discord".to_string(),
+      },
+      trailbase_client::OAuthProvider {
+        name: "oidc0".to_string(),
+        display_name: "My OIDC".to_string(),
+      },
+    ],
+    providers
+  );
+}
+
 async fn register_test() {
   let client = Client::new(&*site(), None).unwrap();
 
@@ -1032,6 +1053,9 @@ fn client_integration_test() {
 
   runtime.block_on(register_test());
   println!("Ran register tests");
+
+  runtime.block_on(list_oauth_providers_test());
+  println!("Ran OAuth provider listing tests");
 
   runtime.block_on(login_anonymous_test());
   println!("Ran login anonymous tests");

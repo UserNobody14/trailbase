@@ -6,12 +6,33 @@ import 'package:logging/logging.dart';
 import 'package:http/http.dart' as http;
 import 'package:trailbase/src/operations.dart';
 
+import './pkce.dart';
 import './record_api.dart';
 import './sse.dart';
 import './token_state.dart';
 import './tokens.dart';
 import './transport.dart';
 import './user.dart';
+
+/// An OAuth provider configured on the server.
+class OAuthProvider {
+  final String name;
+  final String displayName;
+
+  const OAuthProvider({required this.name, required this.displayName});
+
+  @override
+  bool operator ==(Object other) =>
+      other is OAuthProvider &&
+      other.name == name &&
+      other.displayName == displayName;
+
+  @override
+  int get hashCode => Object.hash(name, displayName);
+
+  @override
+  String toString() => 'OAuthProvider(${name}, ${displayName})';
+}
 
 class Client {
   final Uri _baseUrl;
@@ -131,6 +152,47 @@ class Client {
     return null;
   }
 
+  /// Lists the OAuth providers configured on the server.
+  Future<List<OAuthProvider>> listOAuthProviders() async {
+    final response = await fetch('${_authApi}/oauth/providers');
+    final providers = (jsonDecode(response.body)
+        as Map<String, dynamic>)['providers'] as List;
+
+    return providers
+        .map((p) => OAuthProvider(
+              name: (p as List)[0] as String,
+              displayName: p[1] as String,
+            ))
+        .toList();
+  }
+
+  /// Builds the URL starting an OAuth login with [provider].
+  ///
+  /// Open it in a browser. Once the user has authenticated, the server
+  /// redirects to [redirectUri] with a `code` query parameter to be passed to
+  /// [loginWithAuthCode] alongside the pair's verifier.
+  ///
+  /// [redirectUri] must be covered by the server's `redirect_uri_allowlist` or
+  /// `custom_uri_schemes` configuration.
+  Uri oauthLoginUrl(String provider, String redirectUri, PkcePair pkce) =>
+      _authCodeFlowUri(
+          '/${_authApi}/oauth/${provider}/login', redirectUri, pkce);
+
+  /// Builds the URL of the first-party auth UI's login page, which lets the
+  /// user pick an OAuth provider (or sign in with a password) in the browser.
+  ///
+  /// Otherwise behaves like [oauthLoginUrl].
+  Uri authUiLoginUrl(String redirectUri, PkcePair pkce) =>
+      _authCodeFlowUri('/_/auth/login', redirectUri, pkce);
+
+  Uri _authCodeFlowUri(String path, String redirectUri, PkcePair pkce) =>
+      _baseUrl.replace(path: path, queryParameters: {
+        'response_type': 'code',
+        'redirect_uri': redirectUri,
+        'pkce_code_challenge': pkce.challenge,
+      });
+
+  /// Exchanges the authorization code received on the OAuth redirect for tokens.
   Future<void> loginWithAuthCode(
     String authCode, {
     String? pkceCodeVerifier,

@@ -150,6 +150,36 @@ extension Trait where Self == SetupTrailBaseTrait {
     }
   }
 
+  @Test("Test PKCE Challenge Derivation") func testPkceChallengeDerivation() throws {
+    // Test vector from RFC 7636, appendix B.
+    let pair = PkcePair.fromVerifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    #expect(pair.challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+
+    let generated = PkcePair.generate()
+    #expect(generated.challenge == PkcePair.fromVerifier(generated.verifier).challenge)
+    #expect(generated.verifier != PkcePair.generate().verifier)
+  }
+
+  @Test("Test OAuth Login Urls") func testOAuthLoginUrls() throws {
+    let client = try Client(site: URL(string: "http://127.0.0.1:\(PORT)")!, tokens: nil)
+    let pkce = PkcePair.fromVerifier("verifier")
+
+    let loginUrl = client.oauthLoginUrl(
+      provider: "google", redirectUri: "my-app://callback", pkce: pkce)!
+    #expect(loginUrl.path == "/api/auth/v1/oauth/google/login")
+
+    let uiUrl = client.authUiLoginUrl(redirectUri: "my-app://callback", pkce: pkce)!
+    #expect(uiUrl.path == "/_/auth/login")
+
+    for url in [loginUrl, uiUrl] {
+      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+      let query = Dictionary(uniqueKeysWithValues: items.map { ($0.name, $0.value) })
+      #expect(query["response_type"] == "code")
+      #expect(query["redirect_uri"] == "my-app://callback")
+      #expect(query["pkce_code_challenge"] == pkce.challenge)
+    }
+  }
+
   @Test("Test Anonymous Authentication") func testAnonymousAuth() async throws {
     let client = try Client(site: URL(string: "http://127.0.0.1:\(PORT)")!, tokens: nil)
     #expect(client.user == nil)

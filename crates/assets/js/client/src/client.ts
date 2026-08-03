@@ -16,7 +16,9 @@ import { DefaultTransport, Transport } from "./transport";
 
 export type { Transport } from "./transport";
 
+import type { AuthCodeToTokenRequest } from "@bindings/AuthCodeToTokenRequest";
 import type { ChangeEmailRequest } from "@bindings/ChangeEmailRequest";
+import type { ConfiguredOAuthProvidersResponse } from "@bindings/ConfiguredOAuthProvidersResponse";
 import type { ConfirmRegisterTotpRequest } from "@bindings/ConfirmRegisterTotpRequest";
 import type { DisableTotpRequest } from "@bindings/DisableTotpRequest";
 import type { LoginAnonymousRequest } from "@bindings/LoginAnonymousRequest";
@@ -81,6 +83,58 @@ type PromotionOptions = {
   email?: string;
   password: string;
 };
+
+/// An OAuth provider configured on the server.
+export type OAuthProvider = {
+  name: string;
+  displayName: string;
+};
+
+/// A PKCE code verifier alongside its derived challenge.
+///
+/// The challenge is handed to the server when starting an OAuth login, the
+/// verifier is kept locally and passed to `loginWithAuthCode`.
+export type PkcePair = {
+  verifier: string;
+  challenge: string;
+};
+
+function base64UrlNoPad(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+/// Derives the challenge for `verifier` as `base64UrlNoPad(sha256(verifier))`.
+export async function pkcePairFromVerifier(
+  verifier: string,
+): Promise<PkcePair> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(verifier),
+  );
+  return { verifier, challenge: base64UrlNoPad(new Uint8Array(digest)) };
+}
+
+/// Generates a PKCE pair from 32 bytes of cryptographically secure randomness.
+export async function generatePkcePair(): Promise<PkcePair> {
+  return await pkcePairFromVerifier(
+    base64UrlNoPad(crypto.getRandomValues(new Uint8Array(32))),
+  );
+}
+
+/// Adds the query parameters selecting the authorization-code flow with PKCE.
+function appendAuthCodeFlowParams(
+  url: URL,
+  redirectUri: string,
+  pkce: PkcePair,
+): URL {
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("redirect_uri", redirectUri);
+  url.searchParams.set("pkce_code_challenge", pkce.challenge);
+  return url;
+}
 
 export type RegisterOptions = {
   email?: string;
@@ -226,6 +280,32 @@ export interface Client {
   loginAnonymously(): Promise<void>;
   logout(): Promise<boolean>;
 
+  /// Lists the OAuth providers configured on the server.
+  listOAuthProviders(): Promise<OAuthProvider[]>;
+  /// Builds the URL starting an OAuth login with the given provider.
+  ///
+  /// Open it in a browser. Once the user has authenticated, the server
+  /// redirects to `redirectUri` with a `code` query parameter to be passed to
+  /// `loginWithAuthCode` alongside the pair's verifier.
+  ///
+  /// `redirectUri` must be covered by the server's `redirect_uri_allowlist` or
+  /// `custom_uri_schemes` configuration.
+  oauthLoginUrl(
+    provider: string,
+    redirectUri: string,
+    pkce: PkcePair,
+  ): URL | undefined;
+  /// Builds the URL of the first-party auth UI's login page, which lets the
+  /// user pick an OAuth provider (or sign in with a password) in the browser.
+  ///
+  /// Otherwise behaves like `oauthLoginUrl`.
+  authUiLoginUrl(redirectUri: string, pkce: PkcePair): URL | undefined;
+  /// Exchanges the authorization code received on the OAuth redirect for tokens.
+  loginWithAuthCode(
+    authCode: string,
+    opts?: { pkceCodeVerifier?: string },
+  ): Promise<void>;
+
   registerTOTP(opts?: { png: boolean }): Promise<RegisterTotp>;
   confirmTOTP(totpUrl: string, totp: string): Promise<void>;
   unregisterTOTP(totp: string): Promise<void>;
@@ -356,6 +436,58 @@ class ClientImpl implements Client {
         redirect_uri: opts.options?.redirectUri ?? null,
       } satisfies RegisterUserRequest),
     });
+  }
+
+  public async listOAuthProviders(): Promise<OAuthProvider[]> {
+    const response = await this.fetch(`${authApiBasePath}/oauth/providers`);
+    const json = (await response.json()) as ConfiguredOAuthProvidersResponse;
+    return json.providers.map(([name, displayName]) => ({
+      name,
+      displayName,
+    }));
+  }
+
+  public oauthLoginUrl(
+    provider: string,
+    redirectUri: string,
+    pkce: PkcePair,
+  ): URL | undefined {
+    if (this._base === undefined) {
+      return undefined;
+    }
+    return appendAuthCodeFlowParams(
+      new URL(`${authApiBasePath}/oauth/${provider}/login`, this._base),
+      redirectUri,
+      pkce,
+    );
+  }
+
+  public authUiLoginUrl(redirectUri: string, pkce: PkcePair): URL | undefined {
+    if (this._base === undefined) {
+      return undefined;
+    }
+    return appendAuthCodeFlowParams(
+      new URL("/_/auth/login", this._base),
+      redirectUri,
+      pkce,
+    );
+  }
+
+  public async loginWithAuthCode(
+    authCode: string,
+    opts?: { pkceCodeVerifier?: string },
+  ): Promise<void> {
+    const response = await this.fetch(`${authApiBasePath}/token`, {
+      method: "POST",
+      body: JSON.stringify({
+        authorization_code: authCode,
+        pkce_code_verifier: opts?.pkceCodeVerifier ?? null,
+      } satisfies AuthCodeToTokenRequest),
+    });
+
+    this.setTokenState(
+      buildTokenState((await response.json()) as LoginResponse),
+    );
   }
 
   public async login(

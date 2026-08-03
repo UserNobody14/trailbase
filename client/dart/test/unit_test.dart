@@ -4,6 +4,36 @@ import 'package:test/test.dart';
 import 'package:trailbase/trailbase.dart';
 
 Future<void> main() async {
+  test('PKCE challenge derivation', () {
+    // Test vector from RFC 7636, appendix B.
+    final pair =
+        Pkce.fromVerifier('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk');
+    expect(
+        pair.challenge, equals('E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'));
+
+    final generated = Pkce.generate();
+    expect(generated.challenge,
+        equals(Pkce.fromVerifier(generated.verifier).challenge));
+    expect(generated.verifier, isNot(equals(Pkce.generate().verifier)));
+  });
+
+  test('OAuth login urls', () {
+    final client = Client('http://localhost:4000');
+    final pkce = Pkce.fromVerifier('verifier');
+
+    final url = client.oauthLoginUrl('google', 'my-app://callback', pkce);
+    expect(url.path, equals('/api/auth/v1/oauth/google/login'));
+
+    final uiUrl = client.authUiLoginUrl('my-app://callback', pkce);
+    expect(uiUrl.path, equals('/_/auth/login'));
+
+    for (final u in [url, uiUrl]) {
+      expect(u.queryParameters['response_type'], equals('code'));
+      expect(u.queryParameters['redirect_uri'], equals('my-app://callback'));
+      expect(u.queryParameters['pkce_code_challenge'], equals(pkce.challenge));
+    }
+  });
+
   test('SSE Error Event decoding', () {
     const json0 = '''
         {

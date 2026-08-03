@@ -116,6 +116,152 @@ as inputs to `/api/auth/v1/login` or `/api/auth/v1/oauth/<PROVIDER_NAME>/login`.
 Note that native apps will need to register the custom scheme first to receive
 the eventual callback.
 
+### Signing in with OAuth from a Client
+
+All client libraries expose the portable parts of the flow above:
+
+* `listOAuthProviders` to discover which providers are configured on your
+  instance, e.g. to render a provider picker of your own.
+* `oauthLoginUrl(provider, redirectUri, pkce)` to build the URL that starts the
+  flow with a specific provider, and `authUiLoginUrl(redirectUri, pkce)` to
+  build the URL of the built-in login page, which lets users pick a provider (or
+  sign in with a password) themselves.
+* A `PkcePair` type generating the verifier and deriving its challenge.
+* `loginWithAuthCode(authCode, verifier)` to complete the login.
+
+Opening the URL and observing the redirect is left to your app, since it depends
+on the platform: a loopback listener on desktop, a custom URI scheme on mobile,
+or a same-tab navigation on the web. `redirectUri` must be covered by your
+instance's `redirect_uri_allowlist` or `custom_uri_schemes` configuration.
+
+export const oauthTs = `
+const pkce = await generatePkcePair();
+
+// Send the user here, e.g. window.location.href = url.toString().
+const url = client.oauthLoginUrl("google", "my-app://callback", pkce);
+
+// ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+await client.loginWithAuthCode(authCode, { pkceCodeVerifier: pkce.verifier });
+`;
+
+export const oauthDart = `
+final pkce = Pkce.generate();
+final url = client.oauthLoginUrl('google', 'my-app://callback', pkce);
+
+// ... your app receives 'my-app://callback?code=<AUTH_CODE>' ...
+
+await client.loginWithAuthCode(authCode, pkceCodeVerifier: pkce.verifier);
+`;
+
+export const oauthSwift = `
+let pkce = PkcePair.generate()
+let url = client.oauthLoginUrl(
+  provider: "google", redirectUri: "my-app://callback", pkce: pkce)
+
+// ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+try await client.loginWithAuthCode(authCode, pkceCodeVerifier: pkce.verifier)
+`;
+
+export const oauthKotlin = `
+val pkce = PkcePair.generate()
+val url = client.oauthLoginUrl("google", "my-app://callback", pkce)
+
+// ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+client.loginWithAuthCode(authCode, pkceCodeVerifier = pkce.verifier)
+`;
+
+export const oauthDotnet = `
+var pkce = PkcePair.Generate();
+var url = client.OAuthLoginUrl("google", "my-app://callback", pkce);
+
+// ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+await client.LoginWithAuthCode(authCode, pkce.Verifier);
+`;
+
+export const oauthRust = `
+let pkce = PkcePair::generate();
+let url = client.oauth_login_url("google", "my-app://callback", &pkce)?;
+
+// ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+client.login_with_auth_code(&auth_code, Some(&pkce.verifier)).await?;
+`;
+
+export const oauthGo = `
+pkce, err := trailbase.GeneratePkcePair()
+url := client.OAuthLoginUrl("google", "my-app://callback", pkce)
+
+// ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+err = client.LoginWithAuthCode(authCode, &pkce.Verifier)
+`;
+
+export const oauthPy = `
+pkce = PkcePair.generate()
+url = client.oauth_login_url("google", "my-app://callback", pkce)
+
+# ... your app receives "my-app://callback?code=<AUTH_CODE>" ...
+
+client.login_with_auth_code(auth_code, pkce.verifier)
+`;
+
+export const oauthCurl = `
+# Discover the configured providers.
+curl http://localhost:4000/api/auth/v1/oauth/providers
+
+# Complete the flow with the code observed on the redirect.
+curl
+  --header "Content-Type: application/json"
+  --request POST
+  --data '{ "authorization_code": "<AUTH_CODE>", "pkce_code_verifier": "<VERIFIER>" }'
+  http://localhost:4000/api/auth/v1/token
+`;
+
+<Tabs>
+  <TabItem label="JS/TS">
+    <Code lang="ts" code={oauthTs} />
+  </TabItem>
+
+  <TabItem label="Dart">
+    <Code lang="dart" code={oauthDart} />
+  </TabItem>
+
+  <TabItem label="Swift">
+    <Code lang="swift" code={oauthSwift} />
+  </TabItem>
+
+  <TabItem label="Kotlin">
+    <Code lang="kotlin" code={oauthKotlin} />
+  </TabItem>
+
+  <TabItem label="C#/.NET">
+    <Code lang="cs" code={oauthDotnet} />
+  </TabItem>
+
+  <TabItem label="Rust">
+    <Code lang="rust" code={oauthRust} />
+  </TabItem>
+
+  <TabItem label="Go">
+    <Code lang="go" code={oauthGo} />
+  </TabItem>
+
+  <TabItem label="Python">
+    <Code lang="python" code={oauthPy} />
+  </TabItem>
+
+  <TabItem label="curl">
+    <Code lang="sh" frame="code" code={oauthCurl} />
+  </TabItem>
+</Tabs>
+
+`examples/blog/flutter` shows the whole loop end-to-end, using a WebView to open
+the built-in login page and a custom URI scheme to catch the redirect.
+
 
 ## Design
 

@@ -32,6 +32,12 @@ extension Pkce on PkcePair {
         base64UrlEncode(List.generate(length, (_) => random.nextInt(256)))
             .split('=')
             .first;
+
+    return fromVerifier(verifier);
+  }
+
+  /// Derives the challenge for [verifier] as base64UrlNoPad(sha256(verifier)).
+  static PkcePair fromVerifier(String verifier) {
     final challenge =
         base64UrlEncode(sha256.convert(ascii.encode(verifier)).bytes)
             .split('=')

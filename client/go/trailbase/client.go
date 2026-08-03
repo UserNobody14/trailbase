@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -150,6 +152,139 @@ func (c *Client) User() *User {
 			Username: claims.Username,
 		}
 	}
+	return nil
+}
+
+// OAuthProvider is an OAuth provider configured on the server.
+type OAuthProvider struct {
+	Name        string
+	DisplayName string
+}
+
+// PkcePair is a PKCE code verifier alongside its derived challenge.
+//
+// The challenge is handed to the server when starting an OAuth login, the
+// verifier is kept locally and passed to Client.LoginWithAuthCode.
+type PkcePair struct {
+	Verifier  string
+	Challenge string
+}
+
+// GeneratePkcePair builds a pair from 32 bytes of cryptographically secure
+// randomness.
+func GeneratePkcePair() (PkcePair, error) {
+	var bytes [32]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return PkcePair{}, err
+	}
+	return PkcePairFromVerifier(base64.RawURLEncoding.EncodeToString(bytes[:])), nil
+}
+
+// PkcePairFromVerifier derives the challenge as base64UrlNoPad(sha256(verifier)).
+func PkcePairFromVerifier(verifier string) PkcePair {
+	digest := sha256.Sum256([]byte(verifier))
+	return PkcePair{
+		Verifier:  verifier,
+		Challenge: base64.RawURLEncoding.EncodeToString(digest[:]),
+	}
+}
+
+// ListOAuthProviders lists the OAuth providers configured on the server.
+func (c *Client) ListOAuthProviders() ([]OAuthProvider, error) {
+	resp, err := c.do("GET", authApi+"/oauth/providers", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed struct {
+		Providers [][]string `json:"providers"`
+	}
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return nil, err
+	}
+
+	providers := make([]OAuthProvider, 0, len(parsed.Providers))
+	for _, p := range parsed.Providers {
+		if len(p) != 2 {
+			return nil, errors.New("malformed provider entry")
+		}
+		providers = append(providers, OAuthProvider{Name: p[0], DisplayName: p[1]})
+	}
+	return providers, nil
+}
+
+// OAuthLoginUrl builds the URL starting an OAuth login with the given provider.
+//
+// Open it in a browser. Once the user has authenticated, the server redirects
+// to redirectUri with a "code" query parameter to be passed to
+// Client.LoginWithAuthCode alongside the pair's verifier.
+//
+// redirectUri must be covered by the server's redirect_uri_allowlist or
+// custom_uri_schemes configuration.
+func (c *Client) OAuthLoginUrl(provider string, redirectUri string, pkce PkcePair) *url.URL {
+	return c.authCodeFlowUrl(
+		fmt.Sprintf("/%s/oauth/%s/login", authApi, url.PathEscape(provider)), redirectUri, pkce)
+}
+
+// AuthUiLoginUrl builds the URL of the first-party auth UI's login page, which
+// lets the user pick an OAuth provider (or sign in with a password) in the
+// browser.
+//
+// Otherwise behaves like Client.OAuthLoginUrl.
+func (c *Client) AuthUiLoginUrl(redirectUri string, pkce PkcePair) *url.URL {
+	return c.authCodeFlowUrl("/_/auth/login", redirectUri, pkce)
+}
+
+func (c *Client) authCodeFlowUrl(path string, redirectUri string, pkce PkcePair) *url.URL {
+	u := *c.BaseUrl()
+	u.Path = path
+
+	query := url.Values{}
+	query.Set("response_type", "code")
+	query.Set("redirect_uri", redirectUri)
+	query.Set("pkce_code_challenge", pkce.Challenge)
+	u.RawQuery = query.Encode()
+
+	return &u
+}
+
+// LoginWithAuthCode exchanges the authorization code received on the OAuth
+// redirect for tokens.
+func (c *Client) LoginWithAuthCode(authCode string, pkceCodeVerifier *string) error {
+	type Request struct {
+		AuthorizationCode string  `json:"authorization_code"`
+		PkceCodeVerifier  *string `json:"pkce_code_verifier"`
+	}
+
+	reqBody, err := json.Marshal(Request{
+		AuthorizationCode: authCode,
+		PkceCodeVerifier:  pkceCodeVerifier,
+	})
+	if err != nil {
+		return err
+	}
+
+	resp, err := c.do("POST", authApi+"/token", reqBody, nil)
+	if err != nil {
+		return err
+	}
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+
+	var tokens Tokens
+	if err := json.Unmarshal(respBody, &tokens); err != nil {
+		return err
+	}
+	c.updateTokens(&tokens)
+
 	return nil
 }
 

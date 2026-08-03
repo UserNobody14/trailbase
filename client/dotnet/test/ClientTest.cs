@@ -109,6 +109,36 @@ public class ClientTest : IClassFixture<ClientTestFixture> {
   }
 
   [Fact]
+  public void PkceChallengeDerivationTest() {
+    // Test vector from RFC 7636, appendix B.
+    var pair = PkcePair.FromVerifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    Assert.Equal("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", pair.Challenge);
+
+    var generated = PkcePair.Generate();
+    Assert.Equal(PkcePair.FromVerifier(generated.Verifier).Challenge, generated.Challenge);
+    Assert.NotEqual(generated.Verifier, PkcePair.Generate().Verifier);
+  }
+
+  [Fact]
+  public void OAuthLoginUrlTest() {
+    var client = new Client($"http://127.0.0.1:{Constants.Port}", null);
+    var pkce = PkcePair.FromVerifier("verifier");
+
+    var loginUrl = client.OAuthLoginUrl("google", "my-app://callback", pkce);
+    Assert.Equal("/api/auth/v1/oauth/google/login", loginUrl.AbsolutePath);
+
+    var uiUrl = client.AuthUiLoginUrl("my-app://callback", pkce);
+    Assert.Equal("/_/auth/login", uiUrl.AbsolutePath);
+
+    foreach (var url in new[] { loginUrl, uiUrl }) {
+      var query = System.Web.HttpUtility.ParseQueryString(url.Query);
+      Assert.Equal("code", query["response_type"]);
+      Assert.Equal("my-app://callback", query["redirect_uri"]);
+      Assert.Equal(pkce.Challenge, query["pkce_code_challenge"]);
+    }
+  }
+
+  [Fact]
   public void EventParseTest() {
     var errEvent = Event.Parse("""
     {

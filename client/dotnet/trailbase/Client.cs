@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json.Serialization;
 using System.Text.Json;
 using System.Diagnostics.CodeAnalysis;
@@ -69,6 +70,74 @@ public class MultiFactorAuthCredentials {
   public MultiFactorAuthCredentials(string mfa_token, string totp) {
     this.mfa_token = mfa_token;
     this.totp = totp;
+  }
+}
+
+/// <summary>An OAuth provider configured on the server.</summary>
+/// <param name="Name">The provider's id, e.g. "google".</param>
+/// <param name="DisplayName">The provider's human-readable name, e.g. "Google".</param>
+public record OAuthProvider(string Name, string DisplayName);
+
+/// <summary>
+/// A PKCE code verifier alongside its derived challenge.
+/// </summary>
+/// <remarks>
+/// The challenge is handed to the server when starting an OAuth login, the verifier is kept
+/// locally and passed to <see cref="Client.LoginWithAuthCode"/>.
+/// </remarks>
+/// <param name="Verifier">The locally-kept secret.</param>
+/// <param name="Challenge">The verifier's digest, shared with the server.</param>
+public record PkcePair(string Verifier, string Challenge) {
+  /// <summary>Generates a pair from 32 bytes of cryptographically secure randomness.</summary>
+  public static PkcePair Generate() {
+    return FromVerifier(Base64UrlNoPad(RandomNumberGenerator.GetBytes(32)));
+  }
+
+  /// <summary>Derives the challenge as base64UrlNoPad(sha256(verifier)).</summary>
+  public static PkcePair FromVerifier(string verifier) {
+    var digest = SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(verifier));
+    return new PkcePair(verifier, Base64UrlNoPad(digest));
+  }
+
+  internal static string Base64UrlNoPad(byte[] bytes) {
+    return Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+  }
+}
+
+/// <summary>
+/// Representation of AuthCodeToTokenRequest JSON objects used to exchange an OAuth authorization
+/// code for tokens.
+/// </summary>
+public class AuthCodeToTokenRequest {
+  /// <summary>The authorization code received on the OAuth redirect.</summary>
+  public string authorization_code { get; }
+  /// <summary>The PKCE verifier matching the challenge used to start the flow.</summary>
+  public string? pkce_code_verifier { get; }
+
+  /// <summary>
+  /// AuthCodeToTokenRequest constructor.
+  /// </summary>
+  /// <param name="authorizationCode">The authorization code received on the OAuth redirect.</param>
+  /// <param name="pkceCodeVerifier">The PKCE verifier matching the challenge used to start the flow.</param>
+  public AuthCodeToTokenRequest(string authorizationCode, string? pkceCodeVerifier = null) {
+    this.authorization_code = authorizationCode;
+    this.pkce_code_verifier = pkceCodeVerifier;
+  }
+}
+
+/// <summary>
+/// Representation of ConfiguredOAuthProvidersResponse JSON objects listing OAuth providers.
+/// </summary>
+public class ConfiguredOAuthProvidersResponse {
+  /// <summary>List of (name, display_name) tuples.</summary>
+  public List<List<string>> providers { get; }
+
+  /// <summary>
+  /// ConfiguredOAuthProvidersResponse constructor.
+  /// </summary>
+  /// <param name="providers">List of (name, display_name) tuples.</param>
+  public ConfiguredOAuthProvidersResponse(List<List<string>> providers) {
+    this.providers = providers;
   }
 }
 
@@ -429,6 +498,74 @@ public class Client {
     );
   }
 
+  /// <summary>Lists the OAuth providers configured on the server.</summary>
+  public async Task<List<OAuthProvider>> ListOAuthProviders() {
+    var response = await Fetch($"{_authApi}/oauth/providers", HttpMethod.Get, null, null);
+
+    var parsed = JsonSerializer.Deserialize<ConfiguredOAuthProvidersResponse>(
+        await response.Content.ReadAsStringAsync(),
+        SourceGenerationContext.Default.ConfiguredOAuthProvidersResponse)!;
+
+    return parsed.providers.Select(p => new OAuthProvider(p[0], p[1])).ToList();
+  }
+
+  /// <summary>Builds the URL starting an OAuth login with the given provider.</summary>
+  /// <remarks>
+  /// Open it in a browser. Once the user has authenticated, the server redirects to
+  /// <paramref name="redirectUri"/> with a "code" query parameter to be passed to
+  /// <see cref="LoginWithAuthCode"/> alongside the pair's verifier.
+  ///
+  /// <paramref name="redirectUri"/> must be covered by the server's redirect_uri_allowlist or
+  /// custom_uri_schemes configuration.
+  /// </remarks>
+  /// <param name="provider">The provider's id, e.g. "google".</param>
+  /// <param name="redirectUri">Where the server sends the user after authenticating.</param>
+  /// <param name="pkce">The PKCE pair whose challenge is shared with the server.</param>
+  public Uri OAuthLoginUrl(string provider, string redirectUri, PkcePair pkce) {
+    return AuthCodeFlowUrl($"/{_authApi}/oauth/{provider}/login", redirectUri, pkce);
+  }
+
+  /// <summary>
+  /// Builds the URL of the first-party auth UI's login page, which lets the user pick an OAuth
+  /// provider (or sign in with a password) in the browser.
+  /// </summary>
+  /// <remarks>Otherwise behaves like <see cref="OAuthLoginUrl"/>.</remarks>
+  /// <param name="redirectUri">Where the server sends the user after authenticating.</param>
+  /// <param name="pkce">The PKCE pair whose challenge is shared with the server.</param>
+  public Uri AuthUiLoginUrl(string redirectUri, PkcePair pkce) {
+    return AuthCodeFlowUrl("/_/auth/login", redirectUri, pkce);
+  }
+
+  private Uri AuthCodeFlowUrl(string path, string redirectUri, PkcePair pkce) {
+    var query = string.Join("&", new[] {
+      $"response_type=code",
+      $"redirect_uri={Uri.EscapeDataString(redirectUri)}",
+      $"pkce_code_challenge={Uri.EscapeDataString(pkce.Challenge)}",
+    });
+
+    return new Uri(site, $"{path}?{query}");
+  }
+
+  /// <summary>Exchanges the authorization code received on the OAuth redirect for tokens.</summary>
+  /// <param name="authCode">The authorization code received on the OAuth redirect.</param>
+  /// <param name="pkceCodeVerifier">The PKCE verifier matching the challenge used to start the flow.</param>
+  public async Task LoginWithAuthCode(string authCode, string? pkceCodeVerifier = null) {
+    var response = await Fetch(
+      $"{_authApi}/token",
+      HttpMethod.Post,
+      JsonContent.Create(
+        new AuthCodeToTokenRequest(authCode, pkceCodeVerifier),
+        SourceGenerationContext.Default.AuthCodeToTokenRequest
+      ),
+      queryParams: null
+    );
+
+    Tokens tokens = JsonSerializer.Deserialize<Tokens>(
+        await response.Content.ReadAsStringAsync(),
+        SourceGenerationContext.Default.Tokens)!;
+    updateTokens(tokens);
+  }
+
   /// <summary>Log in with the given credentials.</summary>
   public async Task<MultiFactorAuthToken?> Login(string emailOrUsername, string password) {
     var response = await Fetch(
@@ -665,6 +802,8 @@ public class Client {
 [JsonSerializable(typeof(RefreshTokenResponse))]
 [JsonSerializable(typeof(RefreshTokenRequest))]
 [JsonSerializable(typeof(RegisterRequest))]
+[JsonSerializable(typeof(AuthCodeToTokenRequest))]
+[JsonSerializable(typeof(ConfiguredOAuthProvidersResponse))]
 [JsonSerializable(typeof(User))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 internal partial class SourceGenerationContext : JsonSerializerContext {

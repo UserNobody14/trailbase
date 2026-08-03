@@ -1,6 +1,6 @@
 library;
 
-export 'src/client.dart' show Client;
+export 'src/client.dart' show Client, OAuthProvider;
 export 'src/pkce.dart';
 export 'src/record_api.dart';
 export 'src/record_id.dart';
